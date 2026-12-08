@@ -1,158 +1,277 @@
-const { Plugin, PluginSettingTab, Setting } = require("obsidian");
+const { Plugin, PluginSettingTab, Setting, Notice } = require("obsidian");
 const { exec } = require("child_process");
-var import_view = require("@codemirror/view");
-var import_language = require("@codemirror/language");
+const { EditorView, ViewPlugin } = require("@codemirror/view");
+const { syntaxTree } = require("@codemirror/language");
+
+const DEFAULT_SETTINGS = {
+  switchToEnglish: "com.apple.keylayout.ABC",
+  switchToPrevious: "com.tencent.inputmethod.wetype.pinyin",
+  imeSelectorPath: "/opt/homebrew/bin/macism",
+  enabled: true,
+  englishCaretColor: "",
+  previousCaretColor: "",
+};
+
+const caretTheme = EditorView.theme({
+  "&.imswitch-caret": { "--caret-color": "var(--imswitch-caret-color)" },
+  "&.imswitch-caret.cm-focused > .cm-scroller > .cm-cursorLayer > .cm-fat-cursor": {
+    backgroundColor: "var(--imswitch-caret-color)",
+  },
+});
 
 module.exports = class AutoSwitchInputPlugin extends Plugin {
   async onload() {
-    const DEFAULT_SETTINGS = {
-      switchToEnglish: "com.apple.keylayout.ABC",
-      switchToPrevious: "com.tencent.inputmethod.wetype.pinyin",
-      imeSelectorPath: "/opt/homebrew/bin/macism",
-      changed: false,
-    };
+    this.settings = { ...DEFAULT_SETTINGS, ...(await this.loadData()) };
+    this.editors = new Set();
+    this.running = true;
+    this.switching = false;
+    this.switchRevision = 0;
 
-    this.settings = Object.assign({}, DEFAULT_SETTINGS);
-
-    await this.loadSettings();
-
-    this.registerEditorExtension(
-      import_view.ViewPlugin.fromClass(createExtension(this.settings))
-    );
+    this.registerEditorExtension([ViewPlugin.define((view) => new IMEEditor(view, this)), caretTheme]);
     this.addSettingTab(new AutoSwitchInputSettingTab(this.app, this));
-
-    this.previousInputMethod = "";
-    this.isInMathBlock = false;
+    this.addCommand({
+      id: "toggle-auto-switching",
+      name: "Toggle automatic input source switching",
+      callback: async () => {
+        const enabled = !this.settings.enabled;
+        await this.updateSetting("enabled", enabled);
+        new Notice(`IMSwitch ${enabled ? "enabled" : "paused"}`);
+      },
+    });
   }
 
-  async loadSettings() {
-    this.settings = Object.assign({}, this.settings, await this.loadData());
+  onunload() {
+    this.running = false;
+    this.pendingSwitch = null;
+    for (const editor of this.editors) editor.stopCaretPolling();
   }
 
-  async saveSettings() {
+  async updateSetting(key, value) {
+    this.settings[key] = value;
+    for (const editor of this.editors) editor.queueSync();
     await this.saveData(this.settings);
+  }
+
+  async requestSwitch(editor, command) {
+    this.pendingSwitch = { editor, command };
+    this.switchRevision++;
+    if (this.switching) return;
+
+    this.switching = true;
+    // Input sources are shared by the OS. Run one switch at a time and keep the latest request.
+    while (this.pendingSwitch) {
+      const request = this.pendingSwitch;
+      this.pendingSwitch = null;
+      if (!request.editor.canControl() || request.editor.target?.command !== request.command) continue;
+      try {
+        await runSelector(request.command);
+      } catch (error) {
+        console.error("IMSwitch could not change the input source:", error);
+      }
+    }
+    this.switching = false;
   }
 };
 
-function createExtension(settings) {
-  return class {
-    constructor(view) {
-      this.previousInputMethodCode = `${settings.imeSelectorPath} ${settings.switchToPrevious}`;
-      this.englishInputMethodCode = `${settings.imeSelectorPath} ${settings.switchToEnglish}`;
-      this.isInsideMathBlock = isInsideMathBlock(view);
-      this.switchIME();
-    }
-    update(update) {
-      if (update.docChanged || update.selectionSet) {
-        const currentInMath = isInsideMathBlock(update.view);
-        if (this.isInsideMathBlock != currentInMath) {
-          this.isInsideMathBlock = currentInMath;
-          this.switchIME();
-        }
-      }
-    }
-    switchIME() {
-      if (settings.changed) {
-        settings.changed = false;
-        this.previousInputMethodCode = `${settings.imeSelectorPath} ${settings.switchToPrevious}`;
-        this.englishInputMethodCode = `${settings.imeSelectorPath} ${settings.switchToEnglish}`;
-      }
-      if (this.isInsideMathBlock) {
-        this.switchToEnglishInput();
-      } else {
-        this.switchToPreviousInputMethod();
-      }
-    }
-    switchToPreviousInputMethod() {
-      exec(this.previousInputMethodCode, (err, stdout, stderr) => {
-        if (err) {
-          console.error("Error switching to previous input method:", err);
-        } else {
-          console.log("Switched back to previous input method");
-        }
-      });
-    }
-    switchToEnglishInput() {
-      exec(this.englishInputMethodCode, (err, stdout, stderr) => {
-        if (err) {
-          console.error("Error switching to English input method:", err);
-        } else {
-          console.log("Switched to English input method");
-        }
-      });
-    }
-  };
+function runSelector(command) {
+  return new Promise((resolve, reject) => {
+    exec(command, { timeout: 3000 }, (error, stdout) => {
+      if (error) reject(error);
+      else resolve(stdout.trim());
+    });
+  });
 }
-function isInsideMathBlock(view) {
-  const state = view.state;
-  const pos = state.selection.main.to;
-  const tree = (0, import_language.syntaxTree)(state);
-  let syntaxNode = tree.resolveInner(pos, -1);
 
-  while (syntaxNode) {
-    if (syntaxNode.name.includes("math")) {
-      if (syntaxNode.name.includes("math-end") && pos > syntaxNode.to) {
-        return false;
+class IMEEditor {
+  constructor(view, plugin) {
+    this.view = view;
+    this.plugin = plugin;
+    this.onVimModeChange = () => this.queueSync();
+    plugin.editors.add(this);
+    this.queueSync();
+  }
+
+  update(update) {
+    if (update.docChanged || update.selectionSet || update.focusChanged ||
+        syntaxTree(update.startState) !== syntaxTree(update.state) || this.vim !== this.view.cm) {
+      this.queueSync();
+    }
+  }
+
+  queueSync() {
+    if (this.syncQueued) return;
+    this.syncQueued = true;
+    queueMicrotask(() => {
+      this.syncQueued = false;
+      if (!this.destroyed && this.plugin.running) this.sync();
+    });
+  }
+
+  canControl() {
+    return !this.destroyed && this.plugin.running && this.plugin.settings.enabled && this.view.hasFocus;
+  }
+
+  watchVim(vim) {
+    if (this.vim === vim) return;
+    this.vim?.off?.("vim-mode-change", this.onVimModeChange);
+    this.vim = vim;
+    vim?.on?.("vim-mode-change", this.onVimModeChange);
+  }
+
+  sync() {
+    // Obsidian attaches its Vim adapter to the CodeMirror view when Vim mode is enabled.
+    this.watchVim(this.view.cm);
+    if (!this.canControl()) {
+      this.target = null;
+      this.stopCaretPolling();
+      return;
+    }
+
+    const settings = this.plugin.settings;
+    const vimState = this.vim?.state?.vim;
+    const vimCommandMode = vimState?.insertMode === false;
+    const useEnglish = vimCommandMode || isInsideMathBlock(this.view);
+    const args = useEnglish ? settings.switchToEnglish : settings.switchToPrevious;
+    const command = `${settings.imeSelectorPath} ${args}`;
+    if (!this.target || this.target.command !== command || this.target.vimCommandMode !== vimCommandMode) {
+      this.target = { command, vimCommandMode };
+      if (settings.imeSelectorPath.trim() && args.trim()) this.plugin.requestSwitch(this, command);
+    }
+
+    if (isHexColor(settings.englishCaretColor) || isHexColor(settings.previousCaretColor)) {
+      this.scheduleCaretPoll(0);
+    } else {
+      this.stopCaretPolling();
+    }
+  }
+
+  scheduleCaretPoll(delay) {
+    if (this.caretTimer || this.readingCaret) return;
+    this.caretTimer = setTimeout(() => this.pollCaret(), delay);
+  }
+
+  async pollCaret() {
+    this.caretTimer = null;
+    const settings = this.plugin.settings;
+    if (!this.canControl() || !(isHexColor(settings.englishCaretColor) || isHexColor(settings.previousCaretColor))) return;
+
+    const path = settings.imeSelectorPath;
+    if (!this.plugin.switching && path.trim()) {
+      this.readingCaret = true;
+      const revision = this.plugin.switchRevision;
+      let source;
+      try {
+        source = await runSelector(path);
+      } catch {
+        // A switch-only selector can still be used with the theme's caret color.
       }
-      if (syntaxNode.name.includes("math-begin") && pos < syntaxNode.from) {
-        return false;
+      this.readingCaret = false;
+      if (this.canControl() && path === settings.imeSelectorPath && revision === this.plugin.switchRevision) {
+        if (source === settings.switchToEnglish.trim()) this.setCaretColor(settings.englishCaretColor);
+        else if (source === settings.switchToPrevious.trim()) this.setCaretColor(settings.previousCaretColor);
+        else this.setCaretColor("");
       }
+    } else if (!path.trim()) {
+      this.setCaretColor("");
+    }
+
+    if (this.canControl()) this.scheduleCaretPoll(1000);
+  }
+
+  setCaretColor(color) {
+    const { dom } = this.view;
+    if (isHexColor(color)) {
+      dom.style.setProperty("--imswitch-caret-color", color);
+      dom.classList.add("imswitch-caret");
+    } else {
+      dom.style.removeProperty("--imswitch-caret-color");
+      dom.classList.remove("imswitch-caret");
+    }
+  }
+
+  stopCaretPolling() {
+    clearTimeout(this.caretTimer);
+    this.caretTimer = null;
+    this.setCaretColor("");
+  }
+
+  destroy() {
+    this.destroyed = true;
+    this.watchVim(null);
+    this.stopCaretPolling();
+    this.plugin.editors.delete(this);
+  }
+}
+
+function isHexColor(color) {
+  return /^#(?:[0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(color);
+}
+
+function syntaxMathAt(tree, pos) {
+  let inside;
+  tree.iterate({
+    from: pos,
+    to: pos,
+    enter({ name, node, from, to }) {
+      if (name.includes("math-begin")) inside = pos > from;
+      else if (name.includes("math-end")) inside = pos < to;
+      else if (name.includes("HyperMD-math")) {
+        inside = true;
+        // Obsidian can mark the entire closing line as math, including prose after `$$`.
+        for (let child = node.firstChild; child; child = child.nextSibling) {
+          if (child.name.includes("math-begin")) inside = pos > child.from;
+          if (child.name.includes("math-end")) {
+            inside = pos < child.to;
+            break;
+          }
+        }
+      } else if (name.includes("math") && inside === undefined) inside = true;
+    },
+  });
+  return inside;
+}
+
+function isInsideMathBlock(view) {
+  const { state } = view;
+  const pos = state.selection.main.to;
+  const line = state.doc.lineAt(pos);
+  const tree = syntaxTree(state);
+  const parsed = syntaxMathAt(tree, pos);
+  if (parsed !== undefined) return parsed;
+
+  // The parser can omit the final empty line of an unfinished block.
+  if (pos === state.doc.length && line.length === 0 && line.number > 1) {
+    return syntaxMathAt(tree, line.from - 1) === true;
+  }
+
+  // Inline drafts with spaces or a missing closing delimiter may have no math nodes.
+  // Keep this fallback on the current line so an unfinished inline draft cannot spill into prose.
+  let open = 0;
+  for (const match of line.text.matchAll(/\\.|\$+/g)) {
+    const start = line.from + match.index;
+    if (start >= pos) break;
+    const token = match[0];
+    if (token[0] !== "$" || token.length > 2) continue;
+
+    const node = tree.resolveInner(start, 1);
+    if (node.name.includes("math")) open = 0;
+    else if (!inLiteralText(node)) {
+      if (!open) open = token.length;
+      else if (token.length === open && pos >= start + token.length) open = 0;
+    }
+  }
+  return open > 0;
+}
+
+function inLiteralText(node) {
+  for (; node; node = node.parent) {
+    if (node.name.includes("inline-code") || node.name.includes("codeblock") || node.name.includes("frontmatter")) {
       return true;
     }
-    syntaxNode = syntaxNode.parent;
   }
-
-  const text = state.doc.toString();
-  let i = 0;
-  while (i < text.length) {
-    if (text[i] === "$") {
-      if (i + 1 < text.length && text[i + 1] === "$") {
-        const blockStart = i;
-        i += 2;
-        let blockEnd = -1;
-        while (i + 1 < text.length) {
-          if (text[i] === "$" && text[i + 1] === "$") {
-            blockEnd = i + 1;
-            break;
-          }
-          i++;
-        }
-        if (blockEnd !== -1 && pos > blockStart && pos <= blockEnd) {
-          return true;
-        }
-        if (blockEnd === -1 && pos > blockStart) {
-          return true;
-        }
-        i = blockEnd !== -1 ? blockEnd + 1 : i;
-      } else {
-        const inlineStart = i;
-        i++;
-        let inlineEnd = -1;
-        while (i < text.length) {
-          if (
-            text[i] === "$" &&
-            (i + 1 >= text.length || text[i + 1] !== "$")
-          ) {
-            inlineEnd = i;
-            break;
-          }
-          i++;
-        }
-        if (inlineEnd !== -1 && pos > inlineStart && pos <= inlineEnd) {
-          return true;
-        }
-        if (inlineEnd === -1 && pos > inlineStart) {
-          return true;
-        }
-        i = inlineEnd !== -1 ? inlineEnd + 1 : i;
-      }
-    } else {
-      i++;
-    }
-  }
-
   return false;
 }
+
 class AutoSwitchInputSettingTab extends PluginSettingTab {
   constructor(app, plugin) {
     super(app, plugin);
@@ -164,41 +283,22 @@ class AutoSwitchInputSettingTab extends PluginSettingTab {
     containerEl.empty();
 
     new Setting(containerEl)
-      .setName("Switch to English IME command args")
-      .setDesc("Enter the command to switch to English input method")
-      .addText((text) =>
-        text
-          .setValue(this.plugin.settings.switchToEnglish)
-          .onChange(async (value) => {
-            this.plugin.settings.switchToEnglish = value;
-            await this.plugin.saveSettings();
-          })
-      );
+      .setName("Automatic input source switching")
+      .addToggle((toggle) => toggle.setValue(this.plugin.settings.enabled)
+        .onChange((value) => this.plugin.updateSetting("enabled", value)));
 
-    new Setting(containerEl)
-      .setName("Switch to previous IME command args")
-      .setDesc("Enter the command to switch back to the previous input method")
-      .addText((text) =>
-        text
-          .setValue(this.plugin.settings.switchToPrevious)
-          .onChange(async (value) => {
-            this.plugin.settings.changed = true;
-            this.plugin.settings.switchToPrevious = value;
-            await this.plugin.saveSettings();
-          })
-      );
+    this.addText("English input source", "Input source ID or command arguments for math and Vim Normal mode.", "switchToEnglish");
+    this.addText("Input source outside math", "Input source ID or command arguments for editing prose.", "switchToPrevious");
+    this.addText("IME selector command", "Path to the input source switching command.", "imeSelectorPath");
+    this.addText("English input caret color", "Use a hex color such as #3B82F6, or leave blank to use the theme.", "englishCaretColor");
+    this.addText("Prose input caret color", "Use a hex color such as #C2410C, or leave blank to use the theme.", "previousCaretColor");
+  }
 
-    new Setting(containerEl)
-      .setName("IME selector command path args")
-      .setDesc("Enter the path to the command")
-      .addText((text) =>
-        text
-          .setValue(this.plugin.settings.imeSelectorPath)
-          .onChange(async (value) => {
-            this.plugin.settings.changed = true;
-            this.plugin.settings.imeSelectorPath = value;
-            await this.plugin.saveSettings();
-          })
-      );
+  addText(name, description, key) {
+    new Setting(this.containerEl)
+      .setName(name)
+      .setDesc(description)
+      .addText((text) => text.setValue(this.plugin.settings[key])
+        .onChange((value) => this.plugin.updateSetting(key, value.trim())));
   }
 }
