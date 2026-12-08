@@ -11,22 +11,56 @@ function loadPlugin() {
   const notices = [];
   const timers = new Map();
   let inputSource = "";
+  let selectorError;
+  let saveError;
   let switching;
   let nextTimer = 0;
   class Plugin {
     registerEditorExtension([createEditor]) { this.createEditor = createEditor; }
-    addSettingTab() {}
+    addSettingTab(tab) { this.tab = tab; }
     addCommand(command) { this.command = command; }
     loadData() { return { imeSelectorPath: "selector", switchToEnglish: "en", switchToPrevious: "zh" }; }
-    saveData(settings) { this.saved = { ...settings }; }
+    saveData(settings) {
+      if (saveError) throw saveError;
+      this.saved = { ...settings };
+    }
+  }
+  class Setting {
+    constructor(container) { container.settings.push(this); this.buttons = []; }
+    setName(name) { this.name = name; return this; }
+    setDesc(desc) { this.desc = desc; return this; }
+    addToggle() { return this; }
+    addText(build) {
+      this.text = {
+        setValue(value) { this.value = value; return this; },
+        getValue() { return this.value; },
+        onChange(callback) { this.change = callback; return this; },
+      };
+      build(this.text);
+      return this;
+    }
+    addButton(build) {
+      const button = {
+        setDisabled(value) { this.disabled = value; return this; },
+        setButtonText(label) { this.label = label; return this; },
+        onClick(callback) { this.click = callback; return this; },
+      };
+      this.buttons.push(button);
+      build(button);
+      return this;
+    }
   }
   const modules = {
-    obsidian: { Plugin, PluginSettingTab: class {}, Notice: class { constructor(message) { notices.push(message); } } },
+    obsidian: {
+      Plugin, Setting,
+      PluginSettingTab: class { containerEl = { empty() { this.settings = []; } }; },
+      Notice: class { constructor(message) { notices.push(message); } },
+    },
     "@codemirror/view": { EditorView: { theme() {} }, ViewPlugin: { define: (create) => create } },
     "@codemirror/language": { syntaxTree: (state) => state.tree },
     child_process: {
       exec(command, _options, callback) {
-        if (command === "selector") callback(null, `${inputSource}\n`);
+        if (command === "selector") callback(selectorError, `${inputSource}\n`);
         else {
           commands.push(command);
           switching = () => {
@@ -47,6 +81,8 @@ function loadPlugin() {
     Plugin: sandbox.module.exports, commands, notices, timers,
     finishSwitch: () => switching(),
     setInputSource: (source) => { inputSource = source; },
+    setSelectorError: (error) => { selectorError = error; },
+    setSaveError: (error) => { saveError = error; },
     runTimer() {
       const [timer, callback] = timers.entries().next().value;
       timers.delete(timer);
@@ -122,6 +158,86 @@ test("keeps inline drafts in math while avoiding prose on the following line and
   assert.equal(checkPositions("`$|x$`", [node("inline-code", 1, 4)]), false);
   assert.equal(checkPositions("---\nprice: $|5\n---", [node("hmd-frontmatter", 10, 13)]), false);
   assert.equal(checkPositions("$$\n\n|", [node("HyperMD-math", 3, 3)]), true);
+});
+
+test("distinguishes prices from numeric formulas and inline drafts on the same line", () => {
+  for (const text of [
+    "预算 $20，明天再买|", "预算 $|20，明天再买", "Budget $20| and $30 tomorrow",
+    "Budget $20 and $|30 tomorrow", "Costs $1,200.50 today|", "价 $ 20，明天|",
+    "Pay $20-$30|", "Try $x+1$ or pay $20|", "Try $2+2$| now",
+    "价格 $20，$x+1$|", "价格 $20$x+1$|", "价格 \\$20| 明天买",
+  ]) assert.equal(checkPositions(text, []), false, text);
+
+  for (const text of [
+    "$2+|2$", "$2|0$", "$2+|", "$2x+|y$", "$2\\pi r|$", "$2(x+|1)$", "$2!|$", "$2,3|$", "$x_{|",
+    "预算 $20，$x+|1$", "价格 $20$x+|1$", "Price $20, $2+|2$", "Try $ 2+|2 $", "$$20|$$",
+  ]) assert.equal(checkPositions(text, []), true, text);
+});
+
+test("corrects the Obsidian inline math nodes that pair a price with a formula opener", () => {
+  const nodes = [node("math-begin", 3, 4), node("math_number", 4, 6), node("error_math", 6, 7), node("math-end", 7, 8)];
+  assert.equal(checkPositions("预算 $20|，$x+1$", nodes), false);
+  assert.equal(checkPositions("预算 $20，$|x+1$", nodes), true);
+  assert.equal(checkPositions("预算 $20，$x+|1$", nodes), true);
+  assert.equal(checkPositions("预算 $20，$x+1$|", nodes), false);
+
+  const numeric = [node("math-begin", 0, 1), node("math_number", 1, 2), node("math", 2, 4), node("math-end", 4, 5)];
+  assert.equal(checkPositions("$2+|2$", numeric), true);
+  assert.equal(checkPositions("$2+2$|", numeric), false);
+});
+
+test("diagnoses the configured selector and only saves a successfully read source", async () => {
+  const { Plugin, commands, setInputSource, setSelectorError, setSaveError } = loadPlugin();
+  const plugin = new Plugin();
+  await plugin.onload();
+  plugin.tab.display();
+  const settings = plugin.tab.containerEl.settings;
+  const prose = settings.find(({ name }) => name === "Input source outside math").text;
+  const status = settings.find(({ name }) => name === "Current input source");
+  const [check, capture] = status.buttons;
+  setInputSource("com.example.pinyin");
+  await check.click();
+  assert.match(status.desc, /reported com\.example\.pinyin/);
+  assert.equal(plugin.saved, undefined);
+  assert.equal(prose.value, "zh");
+
+  for (const [output, error, expected] of [
+    ["", { code: 127 }, /installed and executable/],
+    ["", { code: 126 }, /installed and executable/],
+    ["", { killed: true }, /timed out/],
+    ["", { code: 7 }, /exit 7/],
+    ["", null, /printed no input source ID/],
+    ["com.example.source\na second line", null, /returned .*second line/],
+    ["com.example.source; example", null, /single input source ID/],
+  ]) {
+    setInputSource(output);
+    setSelectorError(error);
+    await capture.click();
+    assert.match(status.desc, expected);
+    assert.equal(plugin.settings.switchToPrevious, "zh");
+    assert.equal(prose.value, "zh");
+    assert.equal(plugin.saved, undefined);
+    assert.equal(capture.disabled, false);
+  }
+
+  setInputSource("com.example.pinyin");
+  setSaveError(new Error("read-only"));
+  await capture.click();
+  assert.match(status.desc, /could not save/);
+  assert.equal(plugin.settings.switchToPrevious, "zh");
+  setSaveError(null);
+  plugin.switching = true;
+  await capture.click();
+  assert.match(status.desc, /automatic switch was in progress/);
+  assert.equal(prose.value, "zh");
+  plugin.switching = false;
+  await capture.click();
+  assert.match(status.desc, /Saved com\.example\.pinyin for prose/);
+  assert.equal(prose.value, "com.example.pinyin");
+  assert.equal(plugin.saved.switchToPrevious, "com.example.pinyin");
+  assert.equal(plugin.saved.imeSelectorPath, "selector");
+  assert.equal(plugin.saved.switchToEnglish, "en");
+  assert.deepEqual(commands, []);
 });
 
 const tick = () => new Promise(setImmediate);
